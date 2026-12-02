@@ -11,6 +11,7 @@ import (
 const (
 	maxEvents          = 128
 	maxAcceptsPerEvent = 32
+	dnsRecoveryDelay   = time.Second
 )
 
 func (s *Server) eventLoop() error {
@@ -55,7 +56,13 @@ func (s *Server) eventLoop() error {
 					s.handleDNSResults(results)
 
 					if err != nil {
-						return err
+						s.resetDNS(err) // 6 правка
+						continue
+					}
+
+					if event&unix.EPOLLHUP != 0 {
+						s.resetDNS(unix.EIO)
+						continue
 					}
 				}
 
@@ -86,20 +93,32 @@ func (s *Server) eventLoop() error {
 			!time.Now().Before(s.acceptResume) {
 
 			if err := s.addFD(s.listenFD, unix.EPOLLIN); err != nil {
-				return err
+				s.acceptResume = time.Now().Add(acceptRetryDelay) // 7 правка
+			} else {
+				s.acceptResume = time.Time{}
+			}
+		}
+
+		if !s.dnsResume.IsZero() &&
+			!time.Now().Before(s.dnsResume) {
+
+			if err := s.resolver.Open(); err != nil {
+				s.dnsResume = time.Now().Add(dnsRecoveryDelay)
+			} else {
+				s.dnsResume = time.Time{}
+			}
+		}
+
+		if s.resolver.FD() >= 0 {
+			eventsMask := uint32(unix.EPOLLIN)
+
+			if s.resolver.WantsWrite() {
+				eventsMask |= unix.EPOLLOUT
 			}
 
-			s.acceptResume = time.Time{}
-		}
-
-		eventsMask := uint32(unix.EPOLLIN)
-
-		if s.resolver.WantsWrite() {
-			eventsMask |= unix.EPOLLOUT
-		}
-
-		if err := s.updateFD(s.resolver.FD(), eventsMask); err != nil {
-			return err
+			if err := s.updateFD(s.resolver.FD(), eventsMask); err != nil {
+				s.resetDNS(err)
+			}
 		}
 	}
 }
@@ -147,6 +166,16 @@ func (s *Server) acceptClients() error {
 			return err
 		}
 
+		if err := unix.SetsockoptInt( // 10 правка
+			fd,
+			unix.IPPROTO_TCP,
+			unix.TCP_NODELAY,
+			1,
+		); err != nil {
+			unix.Close(fd)
+			continue
+		}
+
 		if err := s.addFD(fd, unix.EPOLLIN); err != nil {
 			unix.Close(fd)
 
@@ -184,4 +213,14 @@ func (s *Server) handleDNSResults(results []dns.Result) {
 
 		s.handleDNSResult(c, result)
 	}
+}
+
+func (s *Server) resetDNS(err error) {
+	delete(s.registrations, s.resolver.FD())
+
+	s.resolver.Close()
+
+	s.handleDNSResults(s.resolver.FailAll(err))
+
+	s.dnsResume = time.Now().Add(dnsRecoveryDelay)
 }

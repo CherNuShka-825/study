@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"container/heap"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -26,13 +27,15 @@ const (
 )
 
 type pendingRequest struct {
-	clientFD int
-	domain   string
-	data     []byte
-	attempts int
-	deadline time.Time
-	retryAt  time.Time
-	awaiting bool
+	id         uint16
+	clientFD   int
+	domain     string
+	data       []byte
+	attempts   int
+	deadline   time.Time
+	retryAt    time.Time
+	awaiting   bool
+	timerIndex int
 }
 
 type Result struct {
@@ -43,11 +46,13 @@ type Result struct {
 
 type Resolver struct {
 	fd       int
+	address  unix.SockaddrInet4
 	nextID   uint16
 	pending  map[uint16]*pendingRequest
 	byClient map[int]uint16
 	writable map[uint16]struct{}
 	buffer   [dnsBufferSize]byte
+	timers   requestTimers
 }
 
 func NewResolver(dnsAddress string) (*Resolver, error) {
@@ -72,26 +77,49 @@ func NewResolver(dnsAddress string) (*Resolver, error) {
 		address.Port = int(addr.Port())
 	}
 
+	r := &Resolver{
+		fd:       -1,
+		address:  address,
+		pending:  make(map[uint16]*pendingRequest),
+		byClient: make(map[int]uint16),
+		writable: make(map[uint16]struct{}),
+	}
+
+	if err := r.Open(); err != nil {
+		return nil, err
+	}
+
+	return r, nil
+}
+
+func (r *Resolver) Open() error {
 	fd, err := unix.Socket(
 		unix.AF_INET,
 		unix.SOCK_DGRAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC,
 		0,
 	)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	if err = unix.Connect(fd, &address); err != nil {
+	if err := unix.Connect(fd, &r.address); err != nil {
 		unix.Close(fd)
-		return nil, err
+		return err
 	}
 
-	return &Resolver{
-		fd:       fd,
-		pending:  make(map[uint16]*pendingRequest),
-		byClient: make(map[int]uint16),
-		writable: make(map[uint16]struct{}),
-	}, nil
+	r.fd = fd
+
+	return nil
+}
+
+func (r *Resolver) FailAll(err error) []Result {
+	var results []Result
+
+	for id := range r.pending {
+		results = append(results, r.complete(id, [4]byte{}, err))
+	}
+
+	return results
 }
 
 func readDNSServer() ([4]byte, error) {
@@ -126,6 +154,9 @@ func (r *Resolver) WantsWrite() bool {
 }
 
 func (r *Resolver) Query(clientFD int, domain string) error {
+	if r.fd < 0 {
+		return errors.New("DNS resolver unavailable")
+	}
 	if len(r.pending) >= maxPending {
 		return errors.New("too many DNS requests")
 	}
@@ -156,14 +187,18 @@ func (r *Resolver) Query(clientFD int, domain string) error {
 	r.nextID = id + 1
 
 	request := &pendingRequest{
-		clientFD: clientFD,
-		domain:   canonicalName(domain),
-		data:     data,
-		deadline: time.Now().Add(sendTimeout),
+		id:         id,
+		clientFD:   clientFD,
+		domain:     canonicalName(domain),
+		data:       data,
+		deadline:   time.Now().Add(sendTimeout),
+		timerIndex: -1,
 	}
 
 	r.pending[id] = request
 	r.byClient[clientFD] = id
+
+	heap.Push(&r.timers, request)
 
 	if err := r.sendRequest(id, request, false); err != nil {
 		r.remove(id)
@@ -174,6 +209,9 @@ func (r *Resolver) Query(clientFD int, domain string) error {
 }
 
 func (r *Resolver) sendRequest(id uint16, request *pendingRequest, fromWritable bool) error {
+	defer func() {
+		heap.Fix(&r.timers, request.timerIndex)
+	}()
 	delete(r.writable, id)
 	request.retryAt = time.Time{}
 
@@ -227,6 +265,10 @@ func (r *Resolver) sendRequest(id uint16, request *pendingRequest, fromWritable 
 
 func (r *Resolver) remove(id uint16) {
 	if request, exists := r.pending[id]; exists {
+		if request.timerIndex >= 0 {
+			heap.Remove(&r.timers, request.timerIndex)
+		}
+
 		delete(r.byClient, request.clientFD)
 	}
 
@@ -335,7 +377,15 @@ func (r *Resolver) Expire() []Result {
 	var results []Result
 	now := time.Now()
 
-	for id, request := range r.pending {
+	for len(r.timers) > 0 {
+		request := r.timers[0]
+
+		if now.Before(request.nextDeadline()) {
+			break
+		}
+
+		id := request.id
+
 		if !now.Before(request.deadline) {
 			if !request.awaiting {
 				results = append(results, r.complete(
@@ -378,21 +428,11 @@ func (r *Resolver) Expire() []Result {
 }
 
 func (r *Resolver) Deadline() time.Time {
-	var nearest time.Time
-
-	for _, request := range r.pending {
-		deadline := request.deadline
-
-		if !request.retryAt.IsZero() && request.retryAt.Before(deadline) {
-			deadline = request.retryAt
-		}
-
-		if nearest.IsZero() || deadline.Before(nearest) {
-			nearest = deadline
-		}
+	if len(r.timers) == 0 {
+		return time.Time{}
 	}
 
-	return nearest
+	return r.timers[0].nextDeadline()
 }
 
 func (r *Resolver) TimeoutMillis() int {
@@ -418,5 +458,12 @@ func (r *Resolver) Cancel(clientFD int) {
 }
 
 func (r *Resolver) Close() error {
-	return unix.Close(r.fd)
+	if r.fd < 0 {
+		return nil
+	}
+
+	fd := r.fd
+	r.fd = -1
+
+	return unix.Close(fd)
 }

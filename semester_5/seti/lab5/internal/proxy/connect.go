@@ -31,6 +31,17 @@ func (s *Server) connectRemote(c *Connection) {
 		return
 	}
 
+	if err := unix.SetsockoptInt( // 10 правка
+		fd,
+		unix.IPPROTO_TCP,
+		unix.TCP_NODELAY,
+		1,
+	); err != nil {
+		unix.Close(fd)
+		s.sendConnectError(c, socks5.ReplyFailure)
+		return
+	}
+
 	address := &unix.SockaddrInet4{
 		Addr: c.targetIP,
 		Port: int(c.targetPort),

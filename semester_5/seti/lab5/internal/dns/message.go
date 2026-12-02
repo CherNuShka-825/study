@@ -140,6 +140,12 @@ func ParseResponse(data []byte, id uint16, domain string) ([4]byte, error) {
 		}
 	}
 
+	for owner := range aliases { // 8 правка
+		if _, exists := addresses[owner]; exists {
+			return ip, errors.New("conflicting CNAME and A records")
+		}
+	}
+
 	name := canonicalName(domain)
 
 	for range len(aliases) + 1 {

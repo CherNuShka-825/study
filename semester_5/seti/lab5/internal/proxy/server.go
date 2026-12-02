@@ -29,6 +29,7 @@ type Server struct {
 
 	timers       connectionTimers
 	acceptResume time.Time
+	dnsResume    time.Time
 }
 
 func ParsePort(value string) (int, error) {

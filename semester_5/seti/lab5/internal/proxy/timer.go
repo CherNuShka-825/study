@@ -120,6 +120,12 @@ func (s *Server) timeoutMillis() int {
 		deadline = s.acceptResume
 	}
 
+	if !s.dnsResume.IsZero() &&
+		(deadline.IsZero() || s.dnsResume.Before(deadline)) {
+
+		deadline = s.dnsResume
+	}
+
 	if deadline.IsZero() {
 		return -1
 	}

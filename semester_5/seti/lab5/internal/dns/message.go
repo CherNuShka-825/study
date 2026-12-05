@@ -47,14 +47,13 @@ func BuildQuery(id uint16, domain string) ([]byte, error) {
 	return message.Pack()
 }
 
-func ParseResponse(data []byte, id uint16, domain string) ([4]byte, error) {
-	var ip [4]byte
+func ParseResponse(data []byte, id uint16, domain string) ([][4]byte, error) {
 	var parser dnsmessage.Parser
 
 	header, err := parser.Start(data)
 
 	if err != nil || header.ID != id || !header.Response || header.OpCode != 0 {
-		return ip, ErrUnmatchedResponse
+		return nil, ErrUnmatchedResponse
 	}
 
 	question, err := parser.Question()
@@ -63,18 +62,18 @@ func ParseResponse(data []byte, id uint16, domain string) ([4]byte, error) {
 		question.Type != dnsmessage.TypeA ||
 		question.Class != dnsmessage.ClassINET ||
 		canonicalName(question.Name.String()) != canonicalName(domain) {
-		return ip, ErrUnmatchedResponse
+		return nil, ErrUnmatchedResponse
 	}
 
 	if _, err := parser.Question(); err != dnsmessage.ErrSectionDone {
-		return ip, ErrUnmatchedResponse
+		return nil, ErrUnmatchedResponse
 	}
 
 	if header.RCode != dnsmessage.RCodeSuccess {
-		return ip, errors.New("DNS server returned an error")
+		return nil, errors.New("DNS server returned an error")
 	}
 
-	addresses := make(map[string][4]byte)
+	addresses := make(map[string][][4]byte)
 	aliases := make(map[string]string)
 
 	for {
@@ -88,7 +87,7 @@ func ParseResponse(data []byte, id uint16, domain string) ([4]byte, error) {
 			if header.Truncated {
 				break
 			}
-			return ip, ErrUnmatchedResponse
+			return nil, ErrUnmatchedResponse
 		}
 
 		owner := canonicalName(answer.Name.String())
@@ -106,9 +105,7 @@ func ParseResponse(data []byte, id uint16, domain string) ([4]byte, error) {
 			}
 
 			if err == nil {
-				if _, exists := addresses[owner]; !exists {
-					addresses[owner] = record.A
-				}
+				addresses[owner] = append(addresses[owner], record.A)
 			}
 
 		case answer.Class == dnsmessage.ClassINET &&
@@ -122,7 +119,7 @@ func ParseResponse(data []byte, id uint16, domain string) ([4]byte, error) {
 				target := canonicalName(record.CNAME.String())
 
 				if previous, exists := aliases[owner]; exists && previous != target {
-					return ip, errors.New("conflicting CNAME records")
+					return nil, errors.New("conflicting CNAME records")
 				}
 
 				aliases[owner] = target
@@ -136,13 +133,13 @@ func ParseResponse(data []byte, id uint16, domain string) ([4]byte, error) {
 			if header.Truncated {
 				break
 			}
-			return ip, ErrUnmatchedResponse
+			return nil, ErrUnmatchedResponse
 		}
 	}
 
 	for owner := range aliases { // 8 правка
 		if _, exists := addresses[owner]; exists {
-			return ip, errors.New("conflicting CNAME and A records")
+			return nil, errors.New("conflicting CNAME and A records")
 		}
 	}
 
@@ -158,8 +155,8 @@ func ParseResponse(data []byte, id uint16, domain string) ([4]byte, error) {
 			return address, nil
 		}
 
-		return ip, errors.New("no IPv4 address for requested name")
+		return nil, errors.New("no IPv4 address for requested name")
 	}
 
-	return ip, errors.New("CNAME loop")
+	return nil, errors.New("CNAME loop")
 }

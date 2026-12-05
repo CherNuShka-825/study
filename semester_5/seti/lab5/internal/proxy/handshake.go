@@ -1,4 +1,3 @@
-// Package proxy: messeges before send data
 package proxy
 
 import (
@@ -6,174 +5,78 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func (s *Server) readHandshake(c *Connection) bool {
-	if len(c.handshake) >= handshakeSize {
-		s.closeConnection(c)
-		return false
+func (c *session) readHandshake(events uint32, parse func()) {
+	if events&(readEvents|terminalEvents) == 0 {
+		return
 	}
-
-	var data [handshakeSize]byte
-
-	n, err := unix.Read(
-		c.clientFD,
-		data[:handshakeSize-len(c.handshake)],
-	)
-
+	if len(c.input) >= handshakeSize {
+		c.close()
+		return
+	}
+	var buf [handshakeSize]byte
+	n, err := unix.Read(c.fd, buf[:handshakeSize-len(c.input)])
 	if err == unix.EAGAIN || err == unix.EINTR {
-		return true
+		if events&terminalEvents != 0 {
+			c.close()
+		}
+		return
 	}
-
 	if err != nil || n == 0 {
-		s.closeConnection(c)
-		return false
+		c.close()
+		return
 	}
-
-	c.handshake = append(c.handshake, data[:n]...)
-
-	return s.parseHandshake(c)
+	c.input = append(c.input, buf[:n]...)
+	parse()
 }
 
-func (s *Server) parseHandshake(c *Connection) bool {
-	switch c.state {
-	case StateGreeting:
-		used, allowed, err := socks5.ParseGreeting(c.handshake)
-		if err != nil {
-			s.closeConnection(c)
-			return false
-		}
+func (c *session) readGreeting(events uint32) { c.readHandshake(events, c.parseGreeting) }
+func (c *session) readRequest(events uint32)  { c.readHandshake(events, c.parseRequest) }
 
-		if used == 0 {
-			return true
-		}
-
-		c.handshake = c.handshake[used:]
-
-		s.setState(c, StateGreetingReply)
-
-		if allowed {
-			c.reply = socks5.MakeMethodReply(socks5.MethodNoAuth)
-		} else {
-			c.reply = socks5.MakeMethodReply(socks5.MethodUnsupported)
-			c.closeAfterReply = true
-		}
-
-	case StateRequest:
-		request, used, err := socks5.ParseRequest(c.handshake)
-
-		if err == socks5.ErrUnsupportedAddressType {
-			s.sendConnectError(c, socks5.ReplyAtypUnsupported)
-			return c.state != StateClosed
-		}
-
-		if err != nil {
-			s.sendConnectError(c, socks5.ReplyFailure)
-			return c.state != StateClosed
-		}
-
-		if used == 0 {
-			return true
-		}
-
-		if request.Command != socks5.CmdConnect {
-			s.sendConnectError(c, socks5.ReplyCmdUnsupported)
-			return c.state != StateClosed
-		}
-
-		c.handshake = c.handshake[used:]
-		c.targetPort = request.Port
-
-		n := copy(c.toRemote.Writable(), c.handshake)
-
-		if n != len(c.handshake) {
-			s.closeConnection(c)
-			return false
-		}
-
-		c.toRemote.Produced(n)
-		c.handshake = nil
-
-		if request.AddressType == socks5.AtypIPv4 {
-			c.targetIP = request.IP
-			s.connectRemote(c)
-		} else {
-			s.setState(c, StateResolving)
-
-			if err := s.resolver.Query(
-				c.clientFD,
-				request.Domain,
-			); err != nil {
-				s.sendConnectError(c, socks5.ReplyHostUnreachable)
-			}
-		}
+func (c *session) parseGreeting() {
+	used, allowed, err := socks5.ParseGreeting(c.input)
+	if err != nil {
+		c.close()
+		return
 	}
-
-	return c.state != StateClosed
+	if used == 0 {
+		return
+	}
+	c.input = c.input[used:]
+	if !allowed {
+		c.sendReply(socks5.MakeMethodReply(socks5.MethodUnsupported), c.close)
+		return
+	}
+	c.sendReply(socks5.MakeMethodReply(socks5.MethodNoAuth), c.startRequest)
 }
 
-func (s *Server) writeReply(c *Connection) bool {
-	for range maxIOPerEvent {
-		if len(c.reply) == 0 {
-			break
-		}
-
-		n, err := unix.SendmsgN(
-			c.clientFD,
-			c.reply,
-			nil,
-			nil,
-			unix.MSG_NOSIGNAL,
-		)
-
-		if n > 0 {
-			c.reply = c.reply[n:]
-		}
-
-		if err == unix.EINTR {
-			continue
-		}
-
-		if err == unix.EAGAIN {
-			return true
-		}
-
-		if err != nil || n == 0 {
-			if c.state == StateConnectReply &&
-				!c.closeAfterReply &&
-				c.remoteFD >= 0 {
-
-				s.disableWrite(c, true)
-
-				return s.startRelay(c)
-			}
-
-			s.closeConnection(c)
-
-			return false
-		}
+func (c *session) startRequest() {
+	c.timeout(handshakeTimeout, c.close)
+	if c.watch(readEvents, c.readRequest) {
+		c.parseRequest()
 	}
-
-	if len(c.reply) > 0 {
-		return true
-	}
-
-	if c.closeAfterReply {
-		s.closeConnection(c)
-		return false
-	}
-
-	if c.state == StateGreetingReply {
-		s.setState(c, StateRequest)
-		return s.parseHandshake(c)
-	}
-
-	return s.startRelay(c)
 }
 
-func (s *Server) startRelay(c *Connection) bool {
-	c.reply = nil
-	c.handshake = nil
-
-	s.setState(c, StateRelay)
-
-	return s.finishRelay(c)
+func (c *session) parseRequest() {
+	req, used, err := socks5.ParseRequest(c.input)
+	if err == socks5.ErrUnsupportedAddressType {
+		c.fail(socks5.ReplyAtypUnsupported)
+		return
+	}
+	if err != nil {
+		c.fail(socks5.ReplyFailure)
+		return
+	}
+	if used == 0 {
+		return
+	}
+	handler := newCommand(c, req.Command)
+	if handler == nil {
+		c.fail(socks5.ReplyCmdUnsupported)
+		return
+	}
+	early := c.input[used:]
+	c.input = nil
+	c.clearTimeout()
+	c.command = handler
+	handler.Start(req, early)
 }

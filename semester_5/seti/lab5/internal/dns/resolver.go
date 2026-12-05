@@ -1,7 +1,6 @@
 package dns
 
 import (
-	"container/heap"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -10,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/CherNuShka-825/study/semester_5/seti/lab5/internal/poller"
+	"github.com/CherNuShka-825/study/semester_5/seti/lab5/internal/timer"
 	"golang.org/x/sys/unix"
 )
 
@@ -18,6 +19,7 @@ const (
 	dnsTimeout              = 5 * time.Second
 	sendTimeout             = 5 * time.Second
 	sendRetryDelay          = 100 * time.Millisecond
+	recoveryDelay           = time.Second
 	maxAttempts             = 3
 	maxPending              = 1024
 	maxDNSIDs               = 1 << 16
@@ -26,100 +28,57 @@ const (
 	maxDNSSendsPerEvent     = 64
 )
 
-type pendingRequest struct {
-	id         uint16
-	clientFD   int
-	domain     string
-	data       []byte
-	attempts   int
-	deadline   time.Time
-	retryAt    time.Time
-	awaiting   bool
-	timerIndex int
-}
+type Callback func(ips [][4]byte, err error)
 
-type Result struct {
-	ClientFD int
-	IP       [4]byte
-	Err      error
+type pendingRequest struct {
+	id       uint16
+	domain   string
+	data     []byte
+	attempts int
+	awaiting bool
+	deadline time.Time
+	retryAt  time.Time
+	timer    *timer.Task
+	callback Callback
 }
 
 type Resolver struct {
-	fd       int
-	address  unix.SockaddrInet4
-	nextID   uint16
-	pending  map[uint16]*pendingRequest
-	byClient map[int]uint16
-	writable map[uint16]struct{}
-	buffer   [dnsBufferSize]byte
-	timers   requestTimers
+	eventHandler poller.Handler
+	poller       *poller.Poller
+	timers       *timer.Queue
+	fd           int
+	address      unix.SockaddrInet4
+	nextID       uint16
+	pending      map[uint16]*pendingRequest
+	writable     map[uint16]struct{}
+	buffer       [dnsBufferSize]byte
+	recovery     *timer.Task
+	closed       bool
 }
 
-func NewResolver(dnsAddress string) (*Resolver, error) {
-	var address unix.SockaddrInet4
-
-	if dnsAddress == "" {
-		ip, err := readDNSServer()
-		if err != nil {
-			return nil, err
-		}
-
-		address.Addr = ip
-		address.Port = dnsPort
-	} else {
-		addr, err := netip.ParseAddrPort(dnsAddress)
-
-		if err != nil || !addr.Addr().Is4() || addr.Port() == 0 {
-			return nil, errors.New("invalid DNS resolver address: expected IPv4:port")
-		}
-
-		address.Addr = addr.Addr().As4()
-		address.Port = int(addr.Port())
-	}
-
-	r := &Resolver{
-		fd:       -1,
-		address:  address,
-		pending:  make(map[uint16]*pendingRequest),
-		byClient: make(map[int]uint16),
-		writable: make(map[uint16]struct{}),
-	}
-
-	if err := r.Open(); err != nil {
+func NewResolver(address string, p *poller.Poller, q *timer.Queue) (*Resolver, error) {
+	addr, err := resolverAddress(address)
+	if err != nil {
 		return nil, err
 	}
-
+	r := &Resolver{poller: p, timers: q, fd: -1, address: addr, pending: make(map[uint16]*pendingRequest), writable: make(map[uint16]struct{})}
+	r.eventHandler = r.onEvent
+	if err := r.open(); err != nil {
+		return nil, err
+	}
 	return r, nil
 }
 
-func (r *Resolver) Open() error {
-	fd, err := unix.Socket(
-		unix.AF_INET,
-		unix.SOCK_DGRAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC,
-		0,
-	)
-	if err != nil {
-		return err
+func resolverAddress(value string) (unix.SockaddrInet4, error) {
+	if value == "" {
+		ip, err := readDNSServer()
+		return unix.SockaddrInet4{Addr: ip, Port: dnsPort}, err
 	}
-
-	if err := unix.Connect(fd, &r.address); err != nil {
-		unix.Close(fd)
-		return err
+	addr, err := netip.ParseAddrPort(value)
+	if err != nil || !addr.Addr().Is4() || addr.Port() == 0 {
+		return unix.SockaddrInet4{}, errors.New("invalid DNS resolver address: expected IPv4:port")
 	}
-
-	r.fd = fd
-
-	return nil
-}
-
-func (r *Resolver) FailAll(err error) []Result {
-	var results []Result
-
-	for id := range r.pending {
-		results = append(results, r.complete(id, [4]byte{}, err))
-	}
-
-	return results
+	return unix.SockaddrInet4{Addr: addr.Addr().As4(), Port: int(addr.Port())}, nil
 }
 
 func readDNSServer() ([4]byte, error) {
@@ -127,343 +86,251 @@ func readDNSServer() ([4]byte, error) {
 	if err != nil {
 		return [4]byte{}, err
 	}
-
 	for line := range strings.SplitSeq(string(data), "\n") {
 		fields := strings.Fields(line)
-
 		if len(fields) < 2 || fields[0] != "nameserver" {
 			continue
 		}
-
 		ip, err := netip.ParseAddr(fields[1])
-
 		if err == nil && ip.Is4() {
 			return ip.As4(), nil
 		}
 	}
-
 	return [4]byte{}, errors.New("IPv4 DNS server not found")
 }
 
-func (r *Resolver) FD() int {
-	return r.fd
-}
-
-func (r *Resolver) WantsWrite() bool {
-	return len(r.writable) > 0
-}
-
-func (r *Resolver) Query(clientFD int, domain string) error {
-	if r.fd < 0 {
-		return errors.New("DNS resolver unavailable")
-	}
-	if len(r.pending) >= maxPending {
-		return errors.New("too many DNS requests")
-	}
-
-	if _, exists := r.byClient[clientFD]; exists {
-		return errors.New("DNS request already pending")
-	}
-
-	id := r.nextID
-
-	for range maxDNSIDs {
-		if _, exists := r.pending[id]; !exists {
-			break
-		}
-
-		id++
-	}
-
-	if _, exists := r.pending[id]; exists {
-		return errors.New("no free DNS ID")
-	}
-
-	data, err := BuildQuery(id, domain)
+func (r *Resolver) open() error {
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}
-
-	r.nextID = id + 1
-
-	request := &pendingRequest{
-		id:         id,
-		clientFD:   clientFD,
-		domain:     canonicalName(domain),
-		data:       data,
-		deadline:   time.Now().Add(sendTimeout),
-		timerIndex: -1,
-	}
-
-	r.pending[id] = request
-	r.byClient[clientFD] = id
-
-	heap.Push(&r.timers, request)
-
-	if err := r.sendRequest(id, request, false); err != nil {
-		r.remove(id)
+	if err := unix.Connect(fd, &r.address); err != nil {
+		unix.Close(fd)
 		return err
 	}
-
+	if err := r.poller.Watch(fd, unix.EPOLLIN, r.eventHandler); err != nil {
+		unix.Close(fd)
+		return err
+	}
+	r.fd = fd
 	return nil
 }
 
-func (r *Resolver) sendRequest(id uint16, request *pendingRequest, fromWritable bool) error {
-	defer func() {
-		heap.Fix(&r.timers, request.timerIndex)
-	}()
-	delete(r.writable, id)
-	request.retryAt = time.Time{}
+func (r *Resolver) Query(domain string, callback Callback) (func(), error) {
+	if r.fd < 0 || r.closed {
+		return nil, errors.New("DNS resolver unavailable")
+	}
+	if len(r.pending) >= maxPending {
+		return nil, errors.New("too many DNS requests")
+	}
+	id := r.nextID
+	for range maxDNSIDs {
+		if _, ok := r.pending[id]; !ok {
+			break
+		}
+		id++
+	}
+	if _, ok := r.pending[id]; ok {
+		return nil, errors.New("no free DNS ID")
+	}
+	data, err := BuildQuery(id, domain)
+	if err != nil {
+		return nil, err
+	}
+	r.nextID = id + 1
+	req := &pendingRequest{id: id, domain: canonicalName(domain), data: data, deadline: time.Now().Add(sendTimeout), callback: callback}
+	r.pending[id] = req
+	if err := r.send(req, false); err != nil {
+		r.remove(req)
+		return nil, err
+	}
+	return func() {
+		if r.pending[id] == req {
+			r.remove(req)
+		}
+	}, nil
+}
 
+func (r *Resolver) remove(req *pendingRequest) {
+	req.timer.Cancel()
+	req.timer = nil
+	delete(r.pending, req.id)
+	delete(r.writable, req.id)
+	req.callback = nil
+}
+
+func (r *Resolver) complete(req *pendingRequest, ips [][4]byte, err error) {
+	callback := req.callback
+	r.remove(req)
+	callback(ips, err)
+}
+
+func (r *Resolver) send(req *pendingRequest, fromWritable bool) error {
+	delete(r.writable, req.id)
+	req.retryAt = time.Time{}
 	var n int
 	var err error
-
-	for {
-		n, err = unix.Write(r.fd, request.data)
-
+	for range maxDNSSendsPerEvent {
+		n, err = unix.Write(r.fd, req.data)
 		if err != unix.EINTR {
 			break
 		}
 	}
-
 	now := time.Now()
-
 	switch err {
 	case nil:
-		if n != len(request.data) {
+		if n != len(req.data) {
 			return errors.New("incomplete DNS datagram")
 		}
-
-		request.attempts++
-		request.awaiting = true
-		request.deadline = now.Add(dnsTimeout)
-
+		req.attempts++
+		req.awaiting = true
+		req.deadline = now.Add(dnsTimeout)
 	case unix.EAGAIN:
 		if fromWritable {
-			request.retryAt = now.Add(sendRetryDelay)
+			req.retryAt = now.Add(sendRetryDelay)
 		} else {
-			r.writable[id] = struct{}{}
+			r.writable[req.id] = struct{}{}
 		}
-
-	case unix.ENOBUFS,
-		unix.ENOMEM,
-		unix.ECONNREFUSED,
-		unix.EHOSTUNREACH,
-		unix.ENETUNREACH,
-		unix.ETIMEDOUT,
-		unix.ENETDOWN,
-		unix.EHOSTDOWN:
-
-		request.retryAt = now.Add(sendRetryDelay)
-
+	case unix.EINTR, unix.ENOBUFS, unix.ENOMEM, unix.ECONNREFUSED, unix.EHOSTUNREACH, unix.ENETUNREACH, unix.ETIMEDOUT, unix.ENETDOWN, unix.EHOSTDOWN:
+		req.retryAt = now.Add(sendRetryDelay)
 	default:
 		return fmt.Errorf("DNS send: %w", err)
 	}
-
+	r.arm(req)
 	return nil
 }
 
-func (r *Resolver) remove(id uint16) {
-	if request, exists := r.pending[id]; exists {
-		if request.timerIndex >= 0 {
-			heap.Remove(&r.timers, request.timerIndex)
+func (r *Resolver) arm(req *pendingRequest) {
+	req.timer.Cancel()
+	deadline := req.deadline
+	if !req.retryAt.IsZero() && req.retryAt.Before(deadline) {
+		deadline = req.retryAt
+	}
+	req.timer = r.timers.At(deadline, func() { r.expire(req) })
+}
+
+func (r *Resolver) expire(req *pendingRequest) {
+	now := time.Now()
+	if !now.Before(req.deadline) {
+		if !req.awaiting {
+			r.complete(req, nil, errors.New("DNS send timed out"))
+			return
 		}
-
-		delete(r.byClient, request.clientFD)
+		if req.attempts >= maxAttempts {
+			r.complete(req, nil, errors.New("DNS request timed out"))
+			return
+		}
+		req.awaiting = false
+		req.deadline = now.Add(sendTimeout)
 	}
-
-	delete(r.pending, id)
-	delete(r.writable, id)
+	if err := r.send(req, false); err != nil {
+		r.complete(req, nil, err)
+	}
 }
 
-func (r *Resolver) complete(id uint16, ip [4]byte, err error) Result {
-	result := Result{
-		ClientFD: r.pending[id].clientFD,
-		IP:       ip,
-		Err:      err,
-	}
-
-	r.remove(id)
-
-	return result
-}
-
-func (r *Resolver) Flush() []Result {
-	var results []Result
+func (r *Resolver) flush() {
 	count := 0
-
 	for id := range r.writable {
 		if count >= maxDNSSendsPerEvent {
-			break
+			return
 		}
-
 		count++
-		request := r.pending[id]
-
-		if !time.Now().Before(request.deadline) {
-			results = append(results, r.complete(
-				id,
-				[4]byte{},
-				errors.New("DNS send timed out"),
-			))
-
+		req := r.pending[id]
+		if !time.Now().Before(req.deadline) {
+			r.complete(req, nil, errors.New("DNS send timed out"))
 			continue
 		}
-
-		if err := r.sendRequest(id, request, true); err != nil {
-			results = append(results, r.complete(id, [4]byte{}, err))
+		if err := r.send(req, true); err != nil {
+			r.complete(req, nil, err)
 		}
 	}
-
-	return results
 }
 
-func (r *Resolver) ReadResponses() ([]Result, error) {
-	var results []Result
-
+func (r *Resolver) readResponses() error {
 	for range maxDNSResponsesPerEvent {
 		n, err := unix.Read(r.fd, r.buffer[:])
-
-		if err == unix.EINTR {
-			continue
-		}
-
-		if err == unix.EAGAIN {
-			return results, nil
-		}
-
 		switch err {
-		case unix.ECONNREFUSED,
-			unix.EHOSTUNREACH,
-			unix.ENETUNREACH,
-			unix.ETIMEDOUT,
-			unix.ENOBUFS,
-			unix.ENOMEM,
-			unix.ENETDOWN,
-			unix.EHOSTDOWN:
-
-			return results, nil
+		case unix.EINTR:
+			continue
+		case unix.EAGAIN, unix.ECONNREFUSED, unix.EHOSTUNREACH, unix.ENETUNREACH, unix.ETIMEDOUT, unix.ENOBUFS, unix.ENOMEM, unix.ENETDOWN, unix.EHOSTDOWN:
+			return nil
 		}
-
 		if err != nil {
-			return results, err
+			return err
 		}
-
 		if n < 2 {
 			continue
 		}
-
 		id := binary.BigEndian.Uint16(r.buffer[:2])
-
-		request, exists := r.pending[id]
-
-		if !exists || request.attempts == 0 {
+		req := r.pending[id]
+		if req == nil || req.attempts == 0 {
 			continue
 		}
-
-		ip, err := ParseResponse(r.buffer[:n], id, request.domain)
-
+		ips, err := ParseResponse(r.buffer[:n], id, req.domain)
 		if errors.Is(err, ErrUnmatchedResponse) {
 			continue
 		}
-
-		results = append(results, r.complete(id, ip, err))
+		r.complete(req, ips, err)
 	}
-
-	return results, nil
+	return nil
 }
 
-func (r *Resolver) Expire() []Result {
-	var results []Result
-	now := time.Now()
-
-	for len(r.timers) > 0 {
-		request := r.timers[0]
-
-		if now.Before(request.nextDeadline()) {
-			break
+func (r *Resolver) onEvent(events uint32) {
+	if events&(unix.EPOLLIN|unix.EPOLLERR|unix.EPOLLHUP) != 0 {
+		if err := r.readResponses(); err != nil {
+			r.reset(err)
+			return
 		}
-
-		id := request.id
-
-		if !now.Before(request.deadline) {
-			if !request.awaiting {
-				results = append(results, r.complete(
-					id,
-					[4]byte{},
-					errors.New("DNS send timed out"),
-				))
-
-				continue
-			}
-
-			if request.attempts >= maxAttempts {
-				results = append(results, r.complete(
-					id,
-					[4]byte{},
-					errors.New("DNS request timed out"),
-				))
-
-				continue
-			}
-
-			request.awaiting = false
-			request.deadline = now.Add(sendTimeout)
-
-			if err := r.sendRequest(id, request, false); err != nil {
-				results = append(results, r.complete(id, [4]byte{}, err))
-			}
-
-			continue
-		}
-
-		if !request.retryAt.IsZero() && !now.Before(request.retryAt) {
-			if err := r.sendRequest(id, request, false); err != nil {
-				results = append(results, r.complete(id, [4]byte{}, err))
-			}
+		if events&unix.EPOLLHUP != 0 {
+			r.reset(unix.EIO)
+			return
 		}
 	}
-
-	return results
-}
-
-func (r *Resolver) Deadline() time.Time {
-	if len(r.timers) == 0 {
-		return time.Time{}
-	}
-
-	return r.timers[0].nextDeadline()
-}
-
-func (r *Resolver) TimeoutMillis() int {
-	deadline := r.Deadline()
-
-	if deadline.IsZero() {
-		return -1
-	}
-
-	remaining := time.Until(deadline)
-
-	if remaining <= 0 {
-		return 0
-	}
-
-	return int((remaining + time.Millisecond - 1) / time.Millisecond)
-}
-
-func (r *Resolver) Cancel(clientFD int) {
-	if id, exists := r.byClient[clientFD]; exists {
-		r.remove(id)
+	if events&unix.EPOLLOUT != 0 {
+		r.flush()
 	}
 }
 
-func (r *Resolver) Close() error {
+func (r *Resolver) Refresh() {
 	if r.fd < 0 {
-		return nil
+		return
 	}
+	mask := uint32(unix.EPOLLIN)
+	if len(r.writable) > 0 {
+		mask |= unix.EPOLLOUT
+	}
+	if err := r.poller.Watch(r.fd, mask, r.eventHandler); err != nil {
+		r.reset(err)
+	}
+}
 
-	fd := r.fd
+func (r *Resolver) reset(err error) {
+	r.poller.CloseFD(r.fd)
 	r.fd = -1
+	for _, req := range r.pending {
+		r.complete(req, nil, err)
+	}
+	r.recovery.Cancel()
+	r.recovery = r.timers.After(recoveryDelay, r.reopen)
+}
 
-	return unix.Close(fd)
+func (r *Resolver) reopen() {
+	if r.closed {
+		return
+	}
+	if err := r.open(); err != nil {
+		r.recovery = r.timers.After(recoveryDelay, r.reopen)
+	} else {
+		r.recovery = nil
+	}
+}
+
+func (r *Resolver) Close() {
+	r.closed = true
+	r.recovery.Cancel()
+	r.poller.CloseFD(r.fd)
+	r.fd = -1
+	for _, req := range r.pending {
+		r.remove(req)
+	}
 }

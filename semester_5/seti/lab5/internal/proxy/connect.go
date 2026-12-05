@@ -1,142 +1,81 @@
-// Package proxy: connect between proxy and remote server
 package proxy
 
 import (
-	"github.com/CherNuShka-825/study/semester_5/seti/lab5/internal/dns"
+	"syscall"
+
 	"github.com/CherNuShka-825/study/semester_5/seti/lab5/internal/socks5"
 	"golang.org/x/sys/unix"
 )
 
-func (s *Server) handleDNSResult(c *Connection, result dns.Result) {
-	if result.Err != nil {
-		s.sendConnectError(c, socks5.ReplyHostUnreachable)
-		return
-	}
+type connectCommand struct{ tcpSetup }
 
-	c.targetIP = result.IP
-
-	s.connectRemote(c)
-	s.watchClient(c)
-	s.watchRemote(c)
+func (h *connectCommand) Start(req socks5.Request, early []byte) {
+	h.prepare(req, early, false, func(ips [][4]byte) { h.connect(ips[0], req.Port) })
 }
 
-func (s *Server) connectRemote(c *Connection) {
-	fd, err := unix.Socket(
-		unix.AF_INET,
-		unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC,
-		0,
-	)
+func (h *connectCommand) connect(ip [4]byte, port uint16) {
+	fd, err := tcpSocket()
 	if err != nil {
-		s.sendConnectError(c, socks5.ReplyFailure)
+		h.fail(socks5.ReplyFailure)
 		return
 	}
-
-	if err := unix.SetsockoptInt( // 10 правка
-		fd,
-		unix.IPPROTO_TCP,
-		unix.TCP_NODELAY,
-		1,
-	); err != nil {
-		unix.Close(fd)
-		s.sendConnectError(c, socks5.ReplyFailure)
+	h.relay.remote.fd = fd
+	if err := noDelay(fd); err != nil {
+		h.fail(socks5.ReplyFailure)
 		return
 	}
-
-	address := &unix.SockaddrInet4{
-		Addr: c.targetIP,
-		Port: int(c.targetPort),
-	}
-
-	err = unix.Connect(fd, address)
-
-	if err != nil &&
-		err != unix.EINPROGRESS &&
-		err != unix.EINTR {
-
-		unix.Close(fd)
-		s.sendConnectError(c, connectErrorCode(err))
-
-		return
-	}
-
-	c.remoteFD = fd
-	s.connections[fd] = c
-
-	if err == nil {
-		s.connectSuccess(c)
-		return
-	}
-
-	s.setState(c, StateConnecting)
-
-	if err := s.addFD(fd, unix.EPOLLOUT); err != nil {
-		s.sendConnectError(c, socks5.ReplyFailure)
+	err = unix.Connect(fd, &unix.SockaddrInet4{Addr: ip, Port: int(port)})
+	switch err {
+	case nil:
+		h.connected()
+	case unix.EINPROGRESS, unix.EINTR:
+		h.session.timeout(connectTimeout, func() { h.fail(socks5.ReplyHostUnreachable) })
+		if err := h.session.server.poller.Watch(fd, unix.EPOLLOUT, h.onConnect); err != nil {
+			h.fail(socks5.ReplyFailure)
+		}
+	default:
+		h.fail(connectErrorCode(err))
 	}
 }
 
-func (s *Server) connectSuccess(c *Connection) {
-	if c.clientWriteClosed {
-		s.startRelay(c)
+func (h *connectCommand) onConnect(events uint32) {
+	if events&(unix.EPOLLOUT|terminalEvents) == 0 {
 		return
 	}
-
-	addr, err := unix.Getsockname(c.remoteFD)
+	fd := h.relay.remote.fd
+	code, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ERROR)
 	if err != nil {
-		s.sendConnectError(c, socks5.ReplyFailure)
+		h.fail(socks5.ReplyFailure)
 		return
 	}
-
-	ipv4, ok := addr.(*unix.SockaddrInet4)
-
-	if !ok {
-		s.sendConnectError(c, socks5.ReplyFailure)
+	if code != 0 {
+		h.fail(connectErrorCode(syscall.Errno(code)))
 		return
 	}
-
-	c.reply = socks5.MakeConnectReply(
-		socks5.ReplySuccess,
-		ipv4.Addr,
-		uint16(ipv4.Port),
-	)
-
-	s.setState(c, StateConnectReply)
+	if err := h.session.server.poller.Unwatch(fd); err != nil {
+		h.fail(socks5.ReplyFailure)
+		return
+	}
+	h.connected()
 }
 
-func (s *Server) sendConnectError(c *Connection, code byte) {
-	if c.state == StateClosed {
+func (h *connectCommand) connected() {
+	addr, err := socketAddress(h.relay.remote.fd)
+	if err != nil {
+		h.fail(socks5.ReplyFailure)
 		return
 	}
-
-	s.resolver.Cancel(c.clientFD)
-
-	if c.remoteFD >= 0 {
-		s.closeFD(c.remoteFD)
-		c.remoteFD = -1
-	}
-
-	if c.clientWriteClosed {
-		s.closeConnection(c)
-		return
-	}
-
-	c.reply = socks5.MakeConnectReply(code, [4]byte{}, 0)
-	c.closeAfterReply = true
-
-	s.setState(c, StateConnectReply)
-	s.watchClient(c)
+	h.success(addr)
 }
 
 func connectErrorCode(err error) byte {
 	switch err {
 	case unix.ECONNREFUSED:
 		return socks5.ReplyConnectionRefused
-
 	case unix.ENETUNREACH:
 		return socks5.ReplyNetworkUnreachable
-
 	case unix.EHOSTUNREACH, unix.ETIMEDOUT:
 		return socks5.ReplyHostUnreachable
-
 	default:
 		return socks5.ReplyFailure
 	}

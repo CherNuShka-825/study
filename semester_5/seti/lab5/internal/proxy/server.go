@@ -1,4 +1,3 @@
-// Package proxy: main server struct and work with it
 package proxy
 
 import (
@@ -7,220 +6,152 @@ import (
 	"time"
 
 	"github.com/CherNuShka-825/study/semester_5/seti/lab5/internal/dns"
+	"github.com/CherNuShka-825/study/semester_5/seti/lab5/internal/poller"
+	"github.com/CherNuShka-825/study/semester_5/seti/lab5/internal/timer"
 	"golang.org/x/sys/unix"
 )
 
-const backlog = 128
-
-type registration struct {
-	id     uint32
-	events uint32
-}
+const (
+	backlog            = 128
+	maxAcceptsPerEvent = 32
+	acceptRetryDelay   = 100 * time.Millisecond
+)
 
 type Server struct {
-	listenFD int
-	epollFD  int
-
+	listenFD    int
+	poller      *poller.Poller
+	timers      timer.Queue
 	resolver    *dns.Resolver
-	connections map[int]*Connection
-
-	registrations    map[int]registration
-	nextRegistration uint32
-
-	timers       connectionTimers
-	acceptResume time.Time
-	dnsResume    time.Time
+	sessions    map[*session]struct{}
+	acceptRetry *timer.Task
+	err         error
 }
 
 func ParsePort(value string) (int, error) {
 	port, err := strconv.Atoi(value)
-
 	if err != nil || port < 1 || port > 65535 {
 		return 0, fmt.Errorf("invalid port: %s", value)
 	}
-
 	return port, nil
 }
 
 func Run(port int, dnsAddress string) error {
-	server, err := newServer(port, dnsAddress)
+	s, err := newServer(port, dnsAddress)
 	if err != nil {
 		return err
 	}
-
-	defer server.close()
-
-	return server.eventLoop()
+	defer s.close()
+	return s.eventLoop()
 }
 
 func newServer(port int, dnsAddress string) (*Server, error) {
-	listenFD, err := unix.Socket(
-		unix.AF_INET,
-		unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC,
-		0,
-	)
+	fd, err := tcpSocket()
 	if err != nil {
 		return nil, err
 	}
-
-	if err := unix.SetsockoptInt(
-		listenFD,
-		unix.SOL_SOCKET,
-		unix.SO_REUSEADDR,
-		1,
-	); err != nil {
-		unix.Close(listenFD)
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
+		unix.Close(fd)
 		return nil, err
 	}
-
-	address := &unix.SockaddrInet4{
-		Port: port,
-		Addr: [4]byte{0, 0, 0, 0},
-	}
-
-	if err := unix.Bind(listenFD, address); err != nil {
-		unix.Close(listenFD)
+	if err := unix.Bind(fd, &unix.SockaddrInet4{Port: port}); err != nil {
+		unix.Close(fd)
 		return nil, err
 	}
-
-	if err := unix.Listen(listenFD, backlog); err != nil {
-		unix.Close(listenFD)
+	if err := unix.Listen(fd, backlog); err != nil {
+		unix.Close(fd)
 		return nil, err
 	}
-
-	epollFD, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
+	p, err := poller.New()
 	if err != nil {
-		unix.Close(listenFD)
+		unix.Close(fd)
 		return nil, err
 	}
-
-	resolver, err := dns.NewResolver(dnsAddress)
+	s := &Server{listenFD: fd, poller: p, sessions: make(map[*session]struct{})}
+	s.resolver, err = dns.NewResolver(dnsAddress, p, &s.timers)
 	if err != nil {
-		unix.Close(epollFD)
-		unix.Close(listenFD)
+		p.Close()
+		unix.Close(fd)
 		return nil, err
 	}
-
-	s := &Server{
-		listenFD:      listenFD,
-		epollFD:       epollFD,
-		resolver:      resolver,
-		connections:   make(map[int]*Connection),
-		registrations: make(map[int]registration),
-	}
-
-	if err := s.addFD(listenFD, unix.EPOLLIN); err != nil {
+	if err := p.Watch(fd, unix.EPOLLIN, s.acceptClients); err != nil {
 		s.close()
 		return nil, err
 	}
-
-	if err := s.addFD(resolver.FD(), unix.EPOLLIN); err != nil {
-		s.close()
-		return nil, err
-	}
-
 	return s, nil
 }
 
-func (s *Server) addFD(fd int, events uint32) error {
-	s.nextRegistration++
-
-	if s.nextRegistration == 0 {
-		s.nextRegistration++
+func (s *Server) eventLoop() error {
+	for s.err == nil {
+		if err := s.poller.Wait(s.timers.TimeoutMillis()); err != nil {
+			return err
+		}
+		s.timers.RunDue()
+		s.resolver.Refresh()
 	}
-
-	event := &unix.EpollEvent{
-		Events: events,
-		Fd:     int32(fd),
-		Pad:    int32(s.nextRegistration),
-	}
-
-	if err := unix.EpollCtl(
-		s.epollFD,
-		unix.EPOLL_CTL_ADD,
-		fd,
-		event,
-	); err != nil {
-		return err
-	}
-
-	s.registrations[fd] = registration{
-		id:     s.nextRegistration,
-		events: events,
-	}
-
-	return nil
+	return s.err
 }
 
-func (s *Server) updateFD(fd int, events uint32) error {
-	if events == 0 {
-		return s.removeFD(fd)
+func (s *Server) acceptClients(events uint32) {
+	if events&terminalEvents != 0 {
+		s.err = unix.EIO
+		return
 	}
-
-	reg, exists := s.registrations[fd]
-
-	if !exists {
-		return s.addFD(fd, events)
+	for range maxAcceptsPerEvent {
+		fd, _, err := unix.Accept4(s.listenFD, unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC)
+		if acceptRetryable(err) {
+			continue
+		}
+		switch err {
+		case unix.EAGAIN:
+			return
+		case unix.EMFILE, unix.ENFILE, unix.ENOBUFS, unix.ENOMEM:
+			s.pauseAccept()
+			return
+		}
+		if err != nil {
+			s.err = err
+			return
+		}
+		if err := noDelay(fd); err != nil {
+			unix.Close(fd)
+			continue
+		}
+		c := &session{server: s, fd: fd, input: make([]byte, 0, handshakeSize)}
+		if err := s.poller.Watch(fd, readEvents, c.readGreeting); err != nil {
+			unix.Close(fd)
+			if err == unix.ENOSPC || err == unix.ENOMEM {
+				s.pauseAccept()
+				return
+			}
+			continue
+		}
+		s.sessions[c] = struct{}{}
+		c.timeout(handshakeTimeout, c.close)
 	}
-
-	if reg.events == events {
-		return nil
-	}
-
-	event := &unix.EpollEvent{
-		Events: events,
-		Fd:     int32(fd),
-		Pad:    int32(reg.id),
-	}
-
-	if err := unix.EpollCtl(
-		s.epollFD,
-		unix.EPOLL_CTL_MOD,
-		fd,
-		event,
-	); err != nil {
-		return err
-	}
-
-	reg.events = events
-	s.registrations[fd] = reg
-
-	return nil
 }
 
-func (s *Server) removeFD(fd int) error {
-	if _, exists := s.registrations[fd]; !exists {
-		return nil
+func (s *Server) pauseAccept() {
+	if err := s.poller.Unwatch(s.listenFD); err != nil {
+		s.err = err
+		return
 	}
-
-	if err := unix.EpollCtl(
-		s.epollFD,
-		unix.EPOLL_CTL_DEL,
-		fd,
-		nil,
-	); err != nil {
-		return err
-	}
-
-	delete(s.registrations, fd)
-
-	return nil
+	s.acceptRetry = s.timers.After(acceptRetryDelay, s.resumeAccept)
 }
 
-func (s *Server) closeFD(fd int) {
-	delete(s.registrations, fd)
-	delete(s.connections, fd)
-
-	unix.Close(fd)
+func (s *Server) resumeAccept() {
+	if err := s.poller.Watch(s.listenFD, unix.EPOLLIN, s.acceptClients); err != nil {
+		s.acceptRetry = s.timers.After(acceptRetryDelay, s.resumeAccept)
+		return
+	}
+	s.acceptRetry = nil
 }
 
 func (s *Server) close() {
-	for fd := range s.connections {
-		unix.Close(fd)
+	s.acceptRetry.Cancel()
+	for c := range s.sessions {
+		c.close()
 	}
-
 	s.resolver.Close()
-
-	unix.Close(s.listenFD)
-	unix.Close(s.epollFD)
+	s.poller.CloseFD(s.listenFD)
+	s.poller.Close()
 }

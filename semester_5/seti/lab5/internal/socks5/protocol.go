@@ -7,7 +7,9 @@ const (
 	MethodNoAuth      = 0x00
 	MethodUnsupported = 0xFF
 
-	CmdConnect = 0x01
+	CmdConnect      = 0x01
+	CmdBind         = 0x02
+	CmdUDPAssociate = 0x03
 
 	AtypIPv4   = 0x01
 	AtypDomain = 0x03

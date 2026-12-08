@@ -1,0 +1,74 @@
+syntax = "proto2";
+package snakes.v2;
+option java_package = "me.ippolitov.fit.snakes.v2";
+option java_outer_classname = "SnakesProto";
+option go_package = "github.com/CherNuShka-825/study/semester_5/seti/lab4/internal/protocol/pb;pb";
+enum NodeRole { NORMAL = 0; MASTER = 1; DEPUTY = 2; reserved 3; }
+enum PlayerStatus { PLAYING = 0; VIEWING = 1; }
+enum PlayerType { HUMAN = 0; ROBOT = 1; }
+message GamePlayer {
+ required string name = 1;
+ required int32 id = 2;
+ optional string ip_address = 3;
+ optional int32 port = 4;
+ required NodeRole role = 5;
+ optional PlayerType type = 6 [default = HUMAN];
+ required int32 score = 7;
+ required PlayerStatus status = 8;
+}
+message GameConfig {
+ optional int32 width = 1 [default = 40];
+ optional int32 height = 2 [default = 30];
+ optional int32 food_static = 3 [default = 1];
+ optional int32 state_delay_ms = 5 [default = 1000];
+}
+message GamePlayers { repeated GamePlayer players = 1; }
+enum Direction { UP = 1; DOWN = 2; LEFT = 3; RIGHT = 4; }
+message GameState {
+ message Coord { optional sint32 x = 1 [default = 0]; optional sint32 y = 2 [default = 0]; }
+ message Snake { required int32 player_id = 1; repeated Coord points = 2; reserved 3; reserved "state"; required Direction head_direction = 4; }
+ required int32 state_order = 1;
+ repeated Snake snakes = 2;
+ repeated Coord foods = 3;
+ required GamePlayers players = 4;
+ required int32 next_player_id = 5;
+}
+message GameAnnouncement {
+ required GamePlayers players = 1;
+ required GameConfig config = 2;
+ optional bool can_join = 3 [default = true];
+ required string game_name = 4;
+ reserved 5;
+}
+message GameMessage {
+ message PingMsg {}
+ message SteerMsg { required Direction direction = 1; }
+ message AckMsg {}
+ message StateMsg { required GameState state = 1; }
+ message AnnouncementMsg { repeated GameAnnouncement games = 1; }
+ message DiscoverMsg {}
+ message JoinMsg { optional PlayerType player_type = 1 [default = HUMAN]; required string player_name = 3; required string game_name = 4; reserved 5; required PlayerStatus requested_status = 6; }
+ message ErrorMsg { required string error_message = 1; required int64 request_seq = 2; }
+ message NodeRoleChangeMsg { optional NodeRole sender_role = 1; optional NodeRole receiver_role = 2; required int32 state_order = 3; }
+ message PlayerStatusChangeMsg { required PlayerStatus status = 1; reserved 2; reserved "state_order"; }
+ message LeaveMsg {}
+ required int64 msg_seq = 1;
+ optional int32 sender_id = 10;
+ optional int32 receiver_id = 11;
+ required uint32 protocol_version = 13;
+ reserved 14;
+ optional string game_name = 17;
+ oneof Type {
+  PingMsg ping = 2;
+  SteerMsg steer = 3;
+  AckMsg ack = 4;
+  StateMsg state = 5;
+  AnnouncementMsg announcement = 6;
+  JoinMsg join = 7;
+  ErrorMsg error = 8;
+  NodeRoleChangeMsg node_role_change = 9;
+  DiscoverMsg discover = 12;
+  PlayerStatusChangeMsg player_status_change = 15;
+  LeaveMsg leave = 16;
+ }
+}

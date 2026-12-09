@@ -45,10 +45,11 @@ func (r *tcpRelay) disableWrite(dst, src *endpoint) {
 	src.out.Consumed(src.out.Len())
 }
 
-func (r *tcpRelay) read(src, dst *endpoint, terminal bool) {
+func (r *tcpRelay) read(src, dst *endpoint) {
 	if src.eof || dst.writeClosed {
 		return
 	}
+
 	for range maxIOPerEvent {
 		if src.out.Len() >= bufferSize {
 			return
@@ -61,9 +62,6 @@ func (r *tcpRelay) read(src, dst *endpoint, terminal bool) {
 		case unix.EINTR:
 			continue
 		case unix.EAGAIN:
-			if terminal {
-				src.eof = true
-			}
 			return
 		case nil:
 			if n == 0 {
@@ -108,12 +106,8 @@ func (r *tcpRelay) write(dst, src *endpoint) {
 }
 
 func (r *tcpRelay) readPending(events uint32) {
-	terminal := events&terminalEvents != 0
 	if events&(readEvents|terminalEvents) != 0 {
-		r.read(&r.client, &r.remote, terminal)
-	}
-	if terminal {
-		r.disableWrite(&r.client, &r.remote)
+		r.read(&r.client, &r.remote)
 	}
 }
 
@@ -130,15 +124,11 @@ func (r *tcpRelay) start() {
 }
 
 func (r *tcpRelay) onEvent(src, dst *endpoint, events uint32) {
-	terminal := events&terminalEvents != 0
 	if events&(readEvents|terminalEvents) != 0 {
-		r.read(src, dst, terminal)
+		r.read(src, dst)
 	}
 	if events&(unix.EPOLLOUT|terminalEvents) != 0 {
 		r.write(src, dst)
-	}
-	if terminal {
-		r.disableWrite(src, dst)
 	}
 	r.finish()
 }

@@ -86,7 +86,7 @@ func (t *tcpSetup) success(addr *unix.SockaddrInet4) {
 	var onEvent func(uint32)
 	onEvent = func(events uint32) {
 		t.relay.readPending(events)
-		if !t.relay.client.writeClosed && events&unix.EPOLLOUT != 0 {
+		if !t.relay.client.writeClosed && events&(unix.EPOLLOUT|terminalEvents) != 0 {
 			if err := writeBytes(c.fd, &data); err != nil {
 				t.relay.disableWrite(&t.relay.client, &t.relay.remote)
 			}

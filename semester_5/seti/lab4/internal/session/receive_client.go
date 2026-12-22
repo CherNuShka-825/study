@@ -11,16 +11,34 @@ import (
 	"github.com/CherNuShka-825/study/semester_5/seti/lab4/internal/reliability"
 )
 
+func (s *Session) matchesBuffered(m *pb.GameMessage, ep netip.AddrPort) bool {
+	return s.buffered != nil && s.bufferedFrom == ep && s.buffered.GetSenderId() == m.GetSenderId() && s.buffered.GetReceiverId() == m.GetReceiverId()
+}
+
 func (s *Session) handleClient(m *pb.GameMessage, ep netip.AddrPort, p *reliability.Peer, now time.Time) {
 	id := s.playerID
 	sender := m.GetSenderId()
 	if id == 0 {
-		id = m.GetReceiverId()
+		switch {
+		case m.GetState() != nil && s.buffered == nil:
+			id = m.GetReceiverId()
+		case m.GetError() != nil && m.ReceiverId == nil:
+			if s.buffered != nil && (s.bufferedFrom != ep || s.buffered.GetSenderId() != sender) {
+				return
+			}
+		case s.matchesBuffered(m, ep):
+			id = s.buffered.GetReceiverId()
+		default:
+			return
+		}
 	}
 	switch {
 	case m.GetError() != nil:
 		request := m.GetError().GetRequestSeq()
 		pending, ok := p.Pending[request]
+		if s.playerID == 0 && (!ok || pending.Kind != reliability.Join || request != s.joinSeq) {
+			return
+		}
 		if !ok {
 			p.LastReceived = now
 			s.ack(m, ep, p, id, sender, now)
@@ -58,11 +76,11 @@ func (s *Session) handleClient(m *pb.GameMessage, ep netip.AddrPort, p *reliabil
 			return
 		}
 		if s.mode == Connecting {
-			if player.Name != s.joinCmd.Player {
+			if player.Name != s.joinCmd.Player || s.playerID == 0 && !s.transport.OwnsEndpoint(player.Endpoint) {
 				return
 			}
 			for pid, candidate := range ps {
-				if s.transport.OwnsEndpoint(candidate.Endpoint) && pid != id {
+				if pid != id && s.transport.OwnsEndpoint(candidate.Endpoint) {
 					return
 				}
 			}
@@ -90,22 +108,25 @@ func (s *Session) handleClient(m *pb.GameMessage, ep netip.AddrPort, p *reliabil
 			return
 		}
 		r := m.GetNodeRoleChange()
-		if r.ReceiverRole != nil && r.GetReceiverRole() != pb.NodeRole_DEPUTY && r.GetReceiverRole() != pb.NodeRole_MASTER {
-			return
-		}
-		if r.SenderRole != nil && r.GetSenderRole() != pb.NodeRole_MASTER && r.GetSenderRole() != pb.NodeRole_NORMAL {
+		handoff := r.SenderRole != nil && r.GetSenderRole() == pb.NodeRole_NORMAL && r.GetReceiverRole() == pb.NodeRole_MASTER
+		stale := s.staleOrder(r.GetStateOrder())
+		if handoff {
+			if !s.haveState || !stale && !s.assignedDeputy && s.currentGame.State.RoleID(game.Deputy) != id {
+				return
+			}
+		} else if r.SenderRole != nil && r.GetSenderRole() != pb.NodeRole_MASTER || r.ReceiverRole != nil && r.GetReceiverRole() != pb.NodeRole_DEPUTY {
 			return
 		}
 		p.LastReceived = now
 		s.ack(m, ep, p, id, sender, now)
-		if !s.haveState || r.GetStateOrder() <= s.currentGame.State.Order || r.GetStateOrder() < s.roleOrder {
+		if !s.haveState || stale {
 			return
 		}
 		s.roleOrder = r.GetStateOrder()
 		if r.ReceiverRole != nil && r.GetReceiverRole() == pb.NodeRole_DEPUTY {
 			s.assignedDeputy = true
 		}
-		if r.GetReceiverRole() == pb.NodeRole_MASTER && r.ReceiverRole != nil && r.SenderRole != nil && r.GetSenderRole() == pb.NodeRole_NORMAL && (s.currentGame.State.RoleID(game.Deputy) == s.playerID || s.assignedDeputy) {
+		if handoff {
 			s.promote(now, r.GetStateOrder())
 		}
 	}
@@ -138,11 +159,12 @@ func (s *Session) completeJoin(now time.Time) {
 	s.dirty = true
 }
 
+func (s *Session) staleOrder(order int32) bool {
+	return s.haveState && order <= s.currentGame.State.Order || order < s.roleOrder
+}
+
 func (s *Session) applyState(g *game.Game, ep netip.AddrPort) {
-	if s.haveState && g.State.Order <= s.currentGame.State.Order {
-		return
-	}
-	if g.State.Order < s.roleOrder {
+	if s.staleOrder(g.State.Order) {
 		return
 	}
 	if _, ok := g.State.Players[s.playerID]; !ok {
@@ -153,6 +175,22 @@ func (s *Session) applyState(g *game.Game, ep netip.AddrPort) {
 	s.haveState = true
 	s.master = ep
 	s.masterID = g.State.RoleID(game.Master)
+	if p, ok := s.peer(ep); ok {
+		for _, queue := range []map[int64]reliability.Pending{p.Pending, p.Deferred} {
+			for seq, pending := range queue {
+				if pending.Kind != reliability.Status || !p.OutsideWindow(seq) {
+					continue
+				}
+				delete(queue, seq)
+				m, err := protocol.Decode(pending.Data)
+				if err != nil {
+					s.notify(err)
+				} else if game.Status(m.GetPlayerStatusChange().GetStatus()) != g.State.Players[s.playerID].Status {
+					s.notify(errors.New("player status differs from requested status"))
+				}
+			}
+		}
+	}
 	s.deputyID = g.State.RoleID(game.Deputy)
 	s.deputy = netip.AddrPort{}
 	if s.deputyID != 0 {

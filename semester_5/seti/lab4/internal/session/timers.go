@@ -19,38 +19,53 @@ func (s *Session) timers(now time.Time) {
 	if len(s.catalog) != before {
 		s.dirty = true
 	}
-	if (s.mode == Menu && s.browsing || s.mode == Recovering) && now.Sub(s.lastDiscover) >= discovery.Interval {
+	searching := s.mode == Recovering
+	if s.mode == Connecting && s.playerID == 0 {
+		p, ok := s.peer(s.master)
+		searching = !ok || now.Sub(p.LastReceived) >= discovery.Interval
+		if now.Sub(s.joinStart) >= JoinTimeout {
+			searching = true
+			s.mode = Recovering
+			s.recoveryStart = now
+			s.buffered = nil
+			if ok {
+				p.Deactivate()
+			}
+			s.dirty = true
+		}
+	}
+	if (s.mode == Menu && s.browsing || searching) && now.Sub(s.lastDiscover) >= discovery.Interval {
 		s.lastDiscover = now
 		s.discover(s.course, now)
 	}
 	if s.mode == Menu {
 		return
 	}
-	if s.mode == Recovering {
-		if now.Sub(s.recoveryStart) >= discovery.Expiry {
+	if searching {
+		if s.mode == Recovering && now.Sub(s.recoveryStart) >= discovery.Expiry {
 			s.finish(fmt.Errorf("no replacement game announcement within %s", discovery.Expiry))
 			return
 		}
+		var latest discovery.Entry
 		for _, e := range s.catalog.List() {
-			if e.Key.Name == s.name && e.Key.Endpoint != s.master && e.Updated.After(s.recoveryStart) {
-				s.startJoin(e.Key, now, true)
-				return
+			if e.Key.Name != s.name || e.Key.Endpoint == s.master || !e.Updated.After(s.failedJoins[e.Key.Endpoint]) {
+				continue
+			}
+			if e.Updated.After(latest.Updated) {
+				latest = e
 			}
 		}
-		return
+		if latest.Key.Endpoint.IsValid() {
+			s.startJoin(latest.Key, now, true)
+			return
+		}
+		if s.mode == Recovering {
+			return
+		}
 	}
 	if s.mode == Connecting {
-		if (s.playerID == 0 || !s.haveConfig) && now.Sub(s.joinStart) >= JoinTimeout {
-			if s.playerID == 0 {
-				s.mode = Recovering
-				s.recoveryStart = now
-				if p, ok := s.peer(s.master); ok {
-					p.Deactivate()
-				}
-				s.dirty = true
-			} else {
-				s.finish(fmt.Errorf("join/configuration timeout after %s", JoinTimeout))
-			}
+		if s.playerID != 0 && !s.haveConfig && now.Sub(s.joinStart) >= JoinTimeout {
+			s.finish(fmt.Errorf("join/configuration timeout after %s", JoinTimeout))
 			return
 		}
 		if !s.readySince.IsZero() && !s.haveState && now.Sub(s.readySince) >= game.MaxDelay+reliability.Timeout {
@@ -129,6 +144,9 @@ func (s *Session) timers(now time.Time) {
 			continue
 		}
 		s.retryPending(k.Endpoint, p, now)
+		if s.mode == Menu {
+			return
+		}
 		if !p.Active {
 			continue
 		}
@@ -157,10 +175,44 @@ func (s *Session) timers(now time.Time) {
 }
 
 func (s *Session) retryPending(endpoint netip.AddrPort, peer *reliability.Peer, now time.Time) {
+	for _, seq := range slices.Sorted(maps.Keys(peer.Deferred)) {
+		v := peer.Deferred[seq]
+		if v.Kind == reliability.Status && peer.OutsideWindow(seq) {
+			if now.Sub(v.LastSent) >= s.config.Delay+reliability.Timeout {
+				delete(peer.Deferred, seq)
+				s.notify(fmt.Errorf("status change could not be confirmed"))
+			}
+			continue
+		}
+		if err := peer.Track(seq, v.Data, v.Kind, now); err != nil {
+			break
+		}
+		delete(peer.Deferred, seq)
+		if !s.write(v.Data, endpoint, now) {
+			break
+		}
+	}
 	for _, seq := range slices.Sorted(maps.Keys(peer.Pending)) {
 		pending := peer.Pending[seq]
 		if !peer.Active && (pending.Kind != reliability.Error || now.Sub(peer.LastReceived) >= reliability.Timeout) {
 			delete(peer.Pending, seq)
+			continue
+		}
+		if peer.OutsideWindow(seq) {
+			switch pending.Kind {
+			case reliability.Join:
+				peer.Ack(seq)
+				s.sendJoin(now, false)
+				return
+			case reliability.Leave:
+				s.finish(nil)
+				return
+			case reliability.Status:
+				if now.Sub(pending.LastSent) >= s.config.Delay+reliability.Timeout {
+					peer.Ack(seq)
+					s.notify(fmt.Errorf("status change could not be confirmed"))
+				}
+			}
 			continue
 		}
 		if now.Sub(pending.LastSent) < reliability.RetryInterval {

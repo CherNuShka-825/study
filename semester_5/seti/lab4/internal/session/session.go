@@ -134,6 +134,7 @@ type gameSession struct {
 	haveConfig, haveState                            bool
 	directions                                       map[int32]game.Direction
 	joinCmd                                          Command
+	failedJoins                                      map[netip.AddrPort]time.Time
 	joinStart, lastConfig, recoveryStart, readySince time.Time
 	buffered                                         *pb.GameMessage
 	bufferedFrom                                     netip.AddrPort

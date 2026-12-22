@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -107,7 +109,13 @@ func (m Model) gameHeader() string {
 	s, c := m.snapshot.State, m.snapshot.Config
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s | tick %d ms | state %d | food %d / %d (actual / target)", safeText(m.snapshot.Name), c.Delay.Milliseconds(), s.Order, len(s.Food), c.Food+len(s.Snakes))
-	for i, id := range s.IDs() {
+	ids := s.IDs()
+	ranking := slices.Clone(ids)
+	slices.SortStableFunc(ranking, func(a, b int32) int {
+		return cmp.Compare(s.Players[b].Score, s.Players[a].Score)
+	})
+	for _, id := range ranking {
+		i := slices.Index(ids, id)
 		p := s.Players[id]
 		marker := " "
 		if id == m.snapshot.ID {

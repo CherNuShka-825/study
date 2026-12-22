@@ -56,11 +56,12 @@ func (s *Session) handleMaster(m *pb.GameMessage, ep netip.AddrPort, p *reliabil
 		}
 		s.ack(m, ep, p, s.playerID, id, now)
 	case m.GetPlayerStatusChange() != nil:
-		if !p.CanReject() {
-			return
-		}
 		if m.GetMsgSeq() <= p.LastStatus {
 			s.ack(m, ep, p, s.playerID, id, now)
+			s.sendState(id, now)
+			return
+		}
+		if !p.CanReject() {
 			return
 		}
 		p.LastStatus = m.GetMsgSeq()

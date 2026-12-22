@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"time"
@@ -45,11 +46,21 @@ func (s *Session) send(m *pb.GameMessage, ep netip.AddrPort, kind reliability.Ki
 			s.notify(err)
 			return false
 		}
-		if err = p.Track(m.GetMsgSeq(), data, kind, now); err != nil {
-			s.finish(err)
+		if len(p.Deferred) == 0 {
+			err = p.Track(m.GetMsgSeq(), data, kind, now)
+			if err == nil {
+				s.write(data, ep, now)
+				return true
+			}
+			if !errors.Is(err, reliability.ErrPendingCapacity) {
+				s.finish(err)
+				return false
+			}
+		}
+		if kind == reliability.Ping {
 			return false
 		}
-		s.write(data, ep, now)
+		p.Defer(m.GetMsgSeq(), data, kind)
 		return true
 	}
 	return s.write(data, ep, now)

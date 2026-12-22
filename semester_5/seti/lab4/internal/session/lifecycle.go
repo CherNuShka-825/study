@@ -92,6 +92,15 @@ func (s *Session) begin(c Command, now time.Time) {
 }
 
 func (s *Session) startJoin(k discovery.Key, now time.Time, preserve bool) {
+	if preserve {
+		if s.failedJoins == nil {
+			s.failedJoins = make(map[netip.AddrPort]time.Time)
+		}
+		s.failedJoins[s.master] = now
+		if p, ok := s.peer(s.master); ok {
+			p.Deactivate()
+		}
+	}
 	s.name = k.Name
 	s.master = k.Endpoint
 	s.playerID = 0
@@ -104,14 +113,19 @@ func (s *Session) startJoin(k discovery.Key, now time.Time, preserve bool) {
 	s.joinStart = now
 	s.readySince = time.Time{}
 	s.lastConfig = time.Time{}
-	if e, ok := s.catalog[k]; ok && s.joinCmd.Kind != CreateRemote {
+	if e, ok := s.catalog[k]; ok && (preserve || s.joinCmd.Kind != CreateRemote) {
 		s.config = e.Config
 		s.haveConfig = true
 	}
-	if _, err := s.activate(k.Endpoint, now); err != nil {
+	p, err := s.activate(k.Endpoint, now)
+	if err != nil {
 		s.finish(err)
 		return
 	}
+	s.sendJoin(now, preserve && !p.OutsideWindow(s.joinSeq))
+}
+
+func (s *Session) sendJoin(now time.Time, preserve bool) {
 	var m *pb.GameMessage
 	if preserve {
 		m = &pb.GameMessage{MsgSeq: new(s.joinSeq), ProtocolVersion: new(protocol.Version), GameName: new(s.name)}

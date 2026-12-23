@@ -3,6 +3,7 @@
 #include "network.h"
 
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -112,8 +113,7 @@ static void process_request(int client_fd, char *buffer, size_t received,
 }
 
 void *handle_client(void *arg) {
-  int client_fd = *(int *)arg;
-  free(arg);
+  int client_fd = (int)(intptr_t)arg;
   if (set_socket_timeouts(client_fd) == -1) {
     if (close(client_fd) == -1) {
       perror("close");

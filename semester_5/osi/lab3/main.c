@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,22 +49,12 @@ int main(void) {
       break;
     }
 
-    int *arg = malloc(sizeof(*arg));
-    if (arg == NULL) {
-      perror("malloc");
-      if (close(client_fd) == -1) {
-        perror("close");
-      }
-      continue;
-    }
-
-    *arg = client_fd;
     pthread_t thread;
 
-    int err = pthread_create(&thread, NULL, handle_client, arg);
+    int err = pthread_create(&thread, NULL, handle_client,
+                             (void *)(intptr_t)client_fd);
     if (err != 0) {
       fprintf(stderr, "pthread_create: %s\n", strerror(err));
-      free(arg);
       if (close(client_fd) == -1) {
         perror("close");
       }

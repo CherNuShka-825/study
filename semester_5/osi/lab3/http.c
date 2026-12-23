@@ -179,13 +179,8 @@ int send_request(int remote_fd, const http_request *request,
 
     size_t size = (size_t)(end - cur);
 
-    if (strncasecmp(cur, "Connection:", 11) != 0 &&
-        strncasecmp(cur, "Proxy-Connection:", 17) != 0 &&
-        strncasecmp(cur, "Keep-Alive:", 11) != 0 &&
-        strncasecmp(cur, "Proxy-Authorization:", 20) != 0) {
-      if (send_all(remote_fd, cur, size + 2) == -1) {
-        return -1;
-      }
+    if (send_all(remote_fd, cur, size + 2) == -1) {
+      return -1;
     }
 
     cur = end + 2;

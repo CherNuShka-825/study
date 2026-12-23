@@ -10,9 +10,10 @@
 
 typedef struct http_request {
   char *method;
-  char host[MAX_HOST_SIZE + 1];
+  char *host;
   int port;
-  char path[MAX_HEADER_SIZE + 1];
+  char *path;
+  char path_separator;
 } http_request;
 
 int parse_request_line(char *line, http_request *request);

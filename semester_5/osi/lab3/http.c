@@ -12,32 +12,33 @@
 #define MAX_PORT 65535
 #define HTTP_SCHEME "http://"
 
-static int parse_url(const char *url, http_request *request) {
+static int parse_url(char *url, http_request *request) {
   if (strncmp(url, HTTP_SCHEME, sizeof(HTTP_SCHEME) - 1) != 0) {
     return -1;
   }
 
-  const char *host = url + sizeof(HTTP_SCHEME) - 1;
+  char *host = url + sizeof(HTTP_SCHEME) - 1;
   size_t host_size = strcspn(host, ":/?");
   if (host_size == 0 || host_size > MAX_HOST_SIZE) {
     return -1;
   }
 
-  memcpy(request->host, host, host_size);
-  request->host[host_size] = '\0';
-
   if (strspn(
-          request->host,
+          host,
           "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") !=
       host_size) {
     return -1;
   }
 
-  const char *path = host + host_size;
+  char *path = host + host_size;
+  char separator = *path;
+  *path = '\0';
+
+  request->host = host;
   request->port = DEFAULT_HTTP_PORT;
 
-  if (*path == ':') {
-    const char *port_start = path + 1;
+  if (separator == ':') {
+    char *port_start = path + 1;
     char *port_end;
 
     if (*port_start < '0' || *port_start > '9') {
@@ -52,21 +53,18 @@ static int parse_url(const char *url, http_request *request) {
 
     request->port = (int)port;
     path = port_end;
+    separator = *path;
   }
 
-  if (*path != '/' && *path != '?' && *path != '\0') {
+  if (separator != '/' && separator != '?' && separator != '\0') {
     return -1;
   }
 
-  const char *prefix = "";
-  if (*path != '/') {
-    prefix = "/";
-  }
+  request->path_separator = separator;
+  request->path = path;
 
-  int count =
-      snprintf(request->path, sizeof(request->path), "%s%s", prefix, path);
-  if (count < 0 || (size_t)count >= sizeof(request->path)) {
-    return -1;
+  if (separator != '\0') {
+    request->path++;
   }
 
   return 0;
@@ -113,10 +111,6 @@ int get_content_length(const char *headers, size_t *length) {
       return -1;
     }
 
-    if (strncasecmp(cur, "Transfer-Encoding:", 18) == 0) {
-      return -1;
-    }
-
     if (strncasecmp(cur, "Content-Length:", 15) == 0) {
       if (found) {
         return -1;
@@ -158,14 +152,15 @@ int get_content_length(const char *headers, size_t *length) {
 
 int send_request(int remote_fd, const http_request *request,
                  const char *headers) {
-  char buffer[MAX_HEADER_SIZE + MAX_HOST_SIZE + 128];
+  char buffer[MAX_HEADER_SIZE + 1];
 
-  int count = snprintf(buffer, sizeof(buffer),
-                       "%s %s %s\r\n"
-                       "Host: %s:%d\r\n"
-                       "Connection: close\r\n",
-                       request->method, request->path, HTTP_VERSION,
-                       request->host, request->port);
+  const char *prefix = "/";
+  if (request->path_separator == '?') {
+    prefix = "/?";
+  }
+
+  int count = snprintf(buffer, sizeof(buffer), "%s %s%s %s\r\n",
+                       request->method, prefix, request->path, HTTP_VERSION);
   if (count < 0 || (size_t)count >= sizeof(buffer)) {
     fprintf(stderr, "Failed to build HTTP request\n");
     return -1;
@@ -184,8 +179,7 @@ int send_request(int remote_fd, const http_request *request,
 
     size_t size = (size_t)(end - cur);
 
-    if (strncasecmp(cur, "Host:", 5) != 0 &&
-        strncasecmp(cur, "Connection:", 11) != 0 &&
+    if (strncasecmp(cur, "Connection:", 11) != 0 &&
         strncasecmp(cur, "Proxy-Connection:", 17) != 0 &&
         strncasecmp(cur, "Keep-Alive:", 11) != 0 &&
         strncasecmp(cur, "Proxy-Authorization:", 20) != 0) {
@@ -206,7 +200,6 @@ int send_error(int client_fd, int status, const char *reason) {
   int count = snprintf(buffer, sizeof(buffer),
                        "%s %d %s\r\n"
                        "Content-Length: 0\r\n"
-                       "Connection: close\r\n"
                        "\r\n",
                        HTTP_VERSION, status, reason);
   if (count < 0 || (size_t)count >= sizeof(buffer)) {

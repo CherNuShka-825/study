@@ -73,19 +73,16 @@ static void forward_request(int client_fd, int remote_fd,
 static void process_request(int client_fd, char *buffer, size_t received,
                             char *header_end) {
   char *line_end = strstr(buffer, "\r\n");
-  size_t line_size = (size_t)(line_end - buffer);
-
-  char line[MAX_HEADER_SIZE + 1];
-  memcpy(line, buffer, line_size);
-  line[line_size] = '\0';
+  *line_end = '\0';
 
   const char *headers = line_end + 2;
+
   const char *body = header_end + sizeof(HEADER_END) - 1;
   size_t body_received = received - (size_t)(body - buffer);
   size_t content_length;
 
   http_request request;
-  if (parse_request_line(line, &request) == -1) {
+  if (parse_request_line(buffer, &request) == -1) {
     fprintf(stderr, "Invalid HTTP request\n");
     send_error(client_fd, 400, "Bad Request");
     return;

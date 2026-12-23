@@ -11,6 +11,8 @@
 #define DEFAULT_HTTP_PORT 80
 #define MAX_PORT 65535
 #define HTTP_SCHEME "http://"
+#define ACCEPTABLE_CHARACTERS                                                  \
+  "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-"
 
 static int parse_url(char *url, http_request *request) {
   if (strncmp(url, HTTP_SCHEME, sizeof(HTTP_SCHEME) - 1) != 0) {
@@ -23,10 +25,7 @@ static int parse_url(char *url, http_request *request) {
     return -1;
   }
 
-  if (strspn(
-          host,
-          "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") !=
-      host_size) {
+  if (strspn(host, ACCEPTABLE_CHARACTERS) != host_size) {
     return -1;
   }
 
